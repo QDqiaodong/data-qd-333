@@ -200,3 +200,75 @@ the Git CLI for packed objects), so a 64-block (256 MiB) version can be received
 inside a 128 MiB address space.
 
 Run the regression suite with `python3 -B -m unittest -v`.
+
+## Long-lived connection migration (`LiveSwitch`)
+
+`LiveSwitch(repository, ref, listener, endpoint)` is the loopback front door
+for a published long-lived service.  `listener` is an already-bound and
+listening TCP socket (bind `127.0.0.1`); `endpoint` is the private Unix socket
+path of the already-ready old-generation `serve_worker`.  The commit the real
+`ref` points at when the `LiveSwitch` is constructed is the old generation's
+commit (`LiveSwitch.old_commit`).  Scope is trusted local processes, loopback
+TCP and private Unix sockets only; the standard library is the only dependency.
+
+The wire protocol is newline-delimited: the first line of a connection is the
+session name (1–64 ASCII letters, digits or hyphens; unique among current
+connections), after which every request and response is one line with at most
+4096 content bytes (newline excluded).  Session state starts as empty
+`bytes`; the worker callback `handle(name, state, frame) -> (new_state,
+response)` returns two `bytes` values of at most 4096 each.  At most 32 TCP
+connections are served at once; per connection requests are processed strictly
+in stream order, each complete frame is handed to exactly one worker once, and
+state updates and responses stay ordered.
+
+```python
+from promotion import LiveSwitch, serve_worker
+
+# Worker process/thread: blocks accepting Unix-socket tunnels.
+serve_worker(endpoint, handle, resume)
+
+# Front door (usually served on its own thread).
+switch = LiveSwitch(repo, 'refs/heads/deploy/svc', tcp_listener, old_unix_path)
+threading.Thread(target=switch.serve, daemon=True).start()
+...
+mapping = switch.switch(new_commit, new_unix_path)
+# {'alpha': 'moved', 'beta': 'retained'}
+switch.close()
+```
+
+`serve_worker(endpoint, handle, resume)` blocks and runs one tunnel thread per
+session; the caller starts and ends the process.  `resume(name, state)` is a
+migration probe (it is not a request and is not counted by `handle`
+accounting): returning true makes the target adopt the carried state and own
+the session thereafter; false closes the probe and the session keeps its old
+tunnel, old worker state and all buffered/partial bytes.
+
+`switch(commit, endpoint)` may run on another thread and at most one switch
+runs at a time.  It reads the real ref again and raises `Rejected` unless
+`commit` equals it (the ref itself stays managed by the original
+`Promoter.promote` entry).  For every session identified at call time and still
+connected, the switch first waits for any request already in flight on the old
+worker to finish (the target resume then receives the state *after* that
+request), opens a resume tunnel to the target, and atomically swaps the
+session's upstream tunnel on acceptance.  Sessions rejected by the target stay
+on the old service.  A session holding only an unfinished half frame does not
+delay the switch: the partial bytes and everything following are reassembled
+by the same per-connection buffer and are carried to whichever generation
+decided the session, so frames are never lost, duplicated or crossed.  Other
+sessions keep sending and receiving while one session's migration is in
+progress; new connections completing their first line after the switch starts
+are routed to the target.  The return value maps every still-connected
+existing session name to `'moved'` or `'retained'`.  `close()` stops accepting
+and shuts down every managed TCP connection and upstream tunnel.
+
+The end-to-end acceptance reproduces the prescribed temporary-repo/loopback
+narrative (alpha moved after its two-frame state is resumed, beta retained
+until its resume policy is flipped, gamma starts at sequence one on the new
+worker, and every logged request executes exactly once) in
+`test_live_switch.py` (including real worker subprocesses) and as a runnable
+script:
+
+```sh
+python3 -B -m unittest test_live_switch -v
+python3 -B live_acceptance.py
+```

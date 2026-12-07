@@ -28,6 +28,17 @@ caller arguments, ``RELEASE_REPO``/``RELEASE_COMMIT`` in the environment),
 records the real exit result and releases the slot when the check exits.
 ``Preflight.publish`` then drives the original :meth:`Promoter.promote`
 lineage and compare-and-swap rules only for a passed identity.
+
+:class:`LiveSwitch` is the loopback front door for a published long-lived
+service: it accepts at most 32 newline-framed TCP sessions (the first line is
+the session name) and normally forwards every complete request, in per-session
+order, to the generation-owning :func:`serve_worker` over a private Unix
+socket.  After the deployment ref moves, :meth:`LiveSwitch.switch` verifies the
+target commit against the real ref, lets each session's in-flight request
+finish on the old worker, asks the new worker to ``resume`` the resulting
+state, and moves accepted sessions atomically while rejected sessions keep
+their old tunnel, state and buffered partial frames.  Clients never
+reconnect.
 """
 
 import contextlib
@@ -36,11 +47,15 @@ import hashlib
 import json
 import os
 import re
+import selectors
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import zlib
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -2091,6 +2106,645 @@ class Preflight:
             return PREFLIGHT_FAILED
         self._promoter.promote(ref, expected, target)
         return PREFLIGHT_APPLIED
+
+
+# ---------------------------------------------------------------------------
+# Long-lived connection migration between published generations
+# ---------------------------------------------------------------------------
+
+#: At most 32 simultaneous TCP sessions through one LiveSwitch.
+LIVE_MAX_CONNECTIONS = 32
+#: Session names are 1–64 ASCII letters, digits or hyphens.
+LIVE_NAME_RE = re.compile(r'[A-Za-z0-9-]{1,64}\Z')
+#: A request/response frame content is at most 4096 bytes (newline excluded).
+LIVE_MAX_FRAME = 4096
+#: A handle state is at most 4096 bytes.
+LIVE_MAX_STATE = 4096
+#: A handle response is at most 4096 bytes.
+LIVE_MAX_RESPONSE = 4096
+#: Unix worker listen backlog.
+LIVE_WORKER_BACKLOG = 64
+#: Private frontend<->worker control messages never exceed this.
+_LIVE_INTERNAL_LIMIT = 1 << 20
+
+_LIVE_MSG_HELLO = 0x01
+_LIVE_MSG_REQUEST = 0x02
+_LIVE_MSG_RESUME = 0x03
+_LIVE_MSG_RESPONSE = 0x80
+_LIVE_MSG_RESUME_RESULT = 0x81
+_LIVE_MSG_ERROR = 0x82
+
+#: switch() result values.
+LIVE_MOVED = 'moved'
+LIVE_RETAINED = 'retained'
+
+
+class _LiveProtocolError(Exception):
+    """A peer violated the private frontend/worker framing."""
+
+
+def _live_send(sock, tag, payload=b''):
+    sock.sendall(struct.pack('>I', len(payload) + 1) + bytes((tag,)) + payload)
+
+
+def _live_recv_exact(sock, size):
+    pieces = []
+    remaining = size
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise ConnectionError('live worker connection closed mid-message')
+        pieces.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(pieces)
+
+
+def _live_recv_message(sock):
+    header = _live_recv_exact(sock, 4)
+    (length,) = struct.unpack('>I', header)
+    if length < 1 or length > _LIVE_INTERNAL_LIMIT:
+        raise _LiveProtocolError(f'invalid internal message length {length}')
+    body = _live_recv_exact(sock, length)
+    return body[0], body[1:]
+
+
+def _live_encode_two(left, right):
+    """Encode two byte strings with uint32 length prefixes."""
+    return (
+        struct.pack('>I', len(left)) + bytes(left)
+        + struct.pack('>I', len(right)) + bytes(right)
+    )
+
+
+def _live_decode_two(payload):
+    pos = 0
+    if len(payload) < 4:
+        raise _LiveProtocolError('truncated two-field payload')
+    (left_len,) = struct.unpack_from('>I', payload, pos)
+    pos += 4
+    if len(payload) < pos + left_len + 4:
+        raise _LiveProtocolError('truncated first field')
+    left = payload[pos:pos + left_len]
+    pos += left_len
+    (right_len,) = struct.unpack_from('>I', payload, pos)
+    pos += 4
+    if len(payload) < pos + right_len:
+        raise _LiveProtocolError('truncated second field')
+    right = payload[pos:pos + right_len]
+    if len(right) != right_len:
+        raise _LiveProtocolError('inconsistent field length')
+    return left, right
+
+
+def _live_encode_resume(name, state):
+    name_bytes = name.encode('ascii')
+    if len(name_bytes) > 255:
+        raise ValueError('session name is too long for the resume handshake')
+    return (
+        bytes((len(name_bytes),)) + name_bytes
+        + struct.pack('>I', len(state)) + bytes(state)
+    )
+
+
+def _live_decode_resume(payload):
+    if not payload:
+        raise _LiveProtocolError('empty resume payload')
+    name_len = payload[0]
+    pos = 1
+    if len(payload) < pos + name_len + 4:
+        raise _LiveProtocolError('truncated resume name')
+    name = payload[pos:pos + name_len].decode('ascii')
+    pos += name_len
+    (state_len,) = struct.unpack_from('>I', payload, pos)
+    pos += 4
+    state = payload[pos:pos + state_len]
+    if len(state) != state_len:
+        raise _LiveProtocolError('truncated resume state')
+    return name, state
+
+
+class _WorkerTunnel:
+    """One ordered, dedicated Unix-socket tunnel for one TCP session."""
+
+    def __init__(self, sock):
+        self.sock = sock
+
+    @classmethod
+    def connect(cls, endpoint):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(os.fspath(endpoint))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                sock.close()
+            raise
+        return cls(sock)
+
+    def hello(self, name_bytes):
+        _live_send(self.sock, _LIVE_MSG_HELLO, name_bytes)
+
+    def request(self, frame):
+        _live_send(self.sock, _LIVE_MSG_REQUEST, frame)
+        tag, payload = _live_recv_message(self.sock)
+        if tag == _LIVE_MSG_ERROR:
+            detail = payload.decode('utf-8', 'replace')
+            raise RuntimeError(f'live worker handle failed: {detail}')
+        if tag != _LIVE_MSG_RESPONSE:
+            raise _LiveProtocolError(f'unexpected worker message tag {tag:#x}')
+        return _live_decode_two(payload)
+
+    def resume(self, name, state):
+        _live_send(self.sock, _LIVE_MSG_RESUME, _live_encode_resume(name, state))
+        tag, payload = _live_recv_message(self.sock)
+        if tag == _LIVE_MSG_ERROR:
+            detail = payload.decode('utf-8', 'replace')
+            raise RuntimeError(f'live worker resume failed: {detail}')
+        if tag != _LIVE_MSG_RESUME_RESULT or len(payload) != 1:
+            raise _LiveProtocolError('invalid resume result message')
+        return payload[0] == 1
+
+    def close(self):
+        # shutdown first so a thread blocked in recv() on this tunnel wakes.
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            self.sock.close()
+
+
+def _serve_worker_tunnel(conn, handle, resume):
+    """Worker side of one session tunnel; each tunnel has its own thread."""
+    name = None
+    state = b''
+    try:
+        while True:
+            tag, payload = _live_recv_message(conn)
+            if tag == _LIVE_MSG_HELLO:
+                try:
+                    name = payload.decode('ascii')
+                except UnicodeDecodeError as exc:
+                    raise _LiveProtocolError('session name is not ASCII') from exc
+                if LIVE_NAME_RE.fullmatch(name) is None:
+                    raise _LiveProtocolError(f'invalid session name {name!r}')
+                state = b''
+            elif tag == _LIVE_MSG_RESUME:
+                name, state_in = _live_decode_resume(payload)
+                if LIVE_NAME_RE.fullmatch(name) is None:
+                    raise _LiveProtocolError(f'invalid session name {name!r}')
+                # resume is a migration probe, never a request and never logged
+                # as one by the caller's handle accounting.
+                decision = bool(resume(name, state_in))
+                _live_send(
+                    conn, _LIVE_MSG_RESUME_RESULT,
+                    b'\x01' if decision else b'\x00',
+                )
+                if not decision:
+                    return
+                # Accepted: this tunnel now continues the session with the
+                # exact state the frontend carried after the old generation's
+                # last completed request.
+                state = bytes(state_in)
+            elif tag == _LIVE_MSG_REQUEST:
+                if name is None:
+                    raise _LiveProtocolError('request before session hello')
+                if len(payload) > LIVE_MAX_FRAME:
+                    raise _LiveProtocolError('request frame exceeds 4096 bytes')
+                new_state, response = handle(name, state, payload)
+                new_state = bytes(new_state)
+                response = bytes(response)
+                if len(new_state) > LIVE_MAX_STATE:
+                    raise ValueError('handle state exceeds 4096 bytes')
+                if len(response) > LIVE_MAX_RESPONSE:
+                    raise ValueError('handle response exceeds 4096 bytes')
+                state = new_state
+                _live_send(conn, _LIVE_MSG_RESPONSE, _live_encode_two(state, response))
+            else:
+                raise _LiveProtocolError(f'unknown frontend message tag {tag:#x}')
+    except (OSError, ConnectionError):
+        # The frontend closed the tunnel (migration, close or client gone).
+        pass
+    except Exception:
+        traceback.print_exc()
+        with contextlib.suppress(OSError):
+            detail = traceback.format_exc().encode('utf-8', 'replace')
+            _live_send(conn, _LIVE_MSG_ERROR, detail[:_LIVE_INTERNAL_LIMIT - 1])
+    finally:
+        with contextlib.suppress(OSError):
+            conn.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            conn.close()
+
+
+def _unix_endpoint_unusable(path):
+    """True when no worker is listening at ``path`` (stale socket file)."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.connect(path)
+    except OSError:
+        return True
+    else:
+        # Something answered; it is a live endpoint, never steal its path.
+        probe.close()
+        return False
+
+
+def serve_worker(endpoint, handle, resume):
+    """Block as one generation's Unix-socket service.
+
+    ``endpoint`` is the private Unix socket path to bind and listen on.
+    Every accepted frontend tunnel runs in its own daemon thread and speaks
+    the private framed protocol: a session starts with its name and empty
+    state, each request invokes ``handle(name, state, frame)`` which returns
+    ``(new_state, response)`` (both bytes of at most 4096), and a migration
+    tunnel sends the carried old state through ``resume(name, state)``; a
+    true result adopts that state on the tunnel, false closes the probe so
+    the session stays with its previous generation.
+
+    The caller starts this entry in a process (or thread) and ends it when
+    the generation is retired.
+    """
+    endpoint_text = os.fspath(endpoint)
+    if not isinstance(endpoint_text, str) or not endpoint_text:
+        raise ValueError('endpoint must be a non-empty Unix socket path')
+    if '\x00' in endpoint_text:
+        raise ValueError('endpoint path must not contain NUL bytes')
+    if not callable(handle) or not callable(resume):
+        raise ValueError('handle and resume must be callable')
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            server.bind(endpoint_text)
+        except OSError:
+            if os.path.exists(endpoint_text) and _unix_endpoint_unusable(endpoint_text):
+                with contextlib.suppress(OSError):
+                    os.unlink(endpoint_text)
+                server.bind(endpoint_text)
+            else:
+                raise
+        server.listen(LIVE_WORKER_BACKLOG)
+        with contextlib.suppress(OSError):
+            # Trusted local same-user processes only; keep the socket private.
+            os.chmod(endpoint_text, 0o600)
+    except BaseException:
+        server.close()
+        raise
+
+    try:
+        while True:
+            try:
+                conn, _peer = server.accept()
+            except OSError:
+                # The listening socket was closed out from under the loop.
+                return
+            thread = threading.Thread(
+                target=_serve_worker_tunnel,
+                args=(conn, handle, resume),
+                name='live-worker-tunnel',
+                daemon=True,
+            )
+            thread.start()
+    finally:
+        with contextlib.suppress(OSError):
+            server.close()
+
+
+class _LiveSession:
+    """One accepted TCP connection and its reassembly/ordering state."""
+
+    __slots__ = (
+        'sid', 'sock', 'thread', 'name', 'buf', 'state', 'turn',
+        'tunnel', 'owner_endpoint', 'alive',
+    )
+
+    def __init__(self, sid, sock, owner_endpoint):
+        self.sid = sid
+        self.sock = sock
+        self.thread = None
+        self.name = None
+        self.buf = bytearray()
+        # State after the last request fully processed on this connection.
+        self.state = b''
+        # Held for the whole request dispatch (upstream round trip plus the
+        # TCP response write); switch() takes it to reach a quiescent point.
+        self.turn = threading.Lock()
+        self.tunnel = None
+        self.owner_endpoint = owner_endpoint
+        self.alive = True
+
+    def close_endpoints(self):
+        self.alive = False
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            self.sock.close()
+        tunnel = self.tunnel
+        if tunnel is not None:
+            tunnel.close()
+
+
+def _extract_line(buf, limit):
+    """Remove and return the next ``\\n``-delimited record.
+
+    Returns ``None`` when no complete record is buffered yet.  Raises
+    :class:`_LiveProtocolError` when the accumulating line exceeds ``limit``
+    before its newline, keeping buffering bounded.
+    """
+    newline = buf.find(b'\n')
+    if newline < 0:
+        if len(buf) > limit:
+            raise _LiveProtocolError('line exceeds the configured maximum length')
+        return None
+    record = bytes(buf[:newline])
+    del buf[:newline + 1]
+    if len(record) > limit:
+        raise _LiveProtocolError('line exceeds the configured maximum length')
+    return record
+
+
+class LiveSwitch:
+    """Front door that migrates live TCP sessions between worker generations.
+
+    Parameters:
+        repository: trusted local Git repository managing ``ref``.
+        ref: the deployment ref whose real commit the old worker was built
+            from; it is read once at construction and again by
+            :meth:`switch`.
+        listener: an already bound and listening TCP ``socket.socket``
+            (loopback); ``serve`` drives its accept loop.
+        endpoint: the private Unix socket path of the already-ready old
+            generation :func:`serve_worker`.
+
+    The class is thread-safe: :meth:`serve` runs the accept/session machinery
+    (typically on its own thread) while :meth:`switch` may run on another
+    thread, and ``close`` may be called from anywhere.
+    """
+
+    def __init__(self, repository, ref, listener, endpoint):
+        self.repository = Path(os.fspath(repository))
+        self.ref = _validate_ref(ref)
+        if not isinstance(listener, socket.socket):
+            raise ValueError('listener must be a listening socket.socket')
+        if listener.type != socket.SOCK_STREAM:
+            raise ValueError('listener must be a TCP (SOCK_STREAM) socket')
+        endpoint_text = os.fspath(endpoint)
+        if not isinstance(endpoint_text, str) or not endpoint_text or '\x00' in endpoint_text:
+            raise ValueError('endpoint must be a non-empty Unix socket path')
+        self._old_endpoint = endpoint_text
+
+        self._promoter = Promoter(self.repository)
+        # The old worker corresponds to the commit the real ref points at
+        # when LiveSwitch is constructed.
+        self.old_commit = self._promoter.read(self.ref)
+
+        self._listener = listener
+        self._closing = threading.Event()
+        self._registry_lock = threading.RLock()
+        self._all_sessions = set()
+        self._by_name = {}
+        self._routing_endpoint = endpoint_text
+        self._sid_counter = 0
+        self._sid_lock = threading.Lock()
+        self._switch_guard = threading.Lock()
+        self._selector = None
+
+    # ------------------------------------------------------------- serving
+
+    def serve(self):
+        """Run the accept loop until :meth:`close`; blocks the caller."""
+        listener = self._listener
+        with contextlib.suppress(OSError):
+            listener.setblocking(False)
+        selector = selectors.DefaultSelector()
+        self._selector = selector
+        selector.register(listener, selectors.EVENT_READ)
+        try:
+            while not self._closing.is_set():
+                try:
+                    events = selector.select(timeout=0.2)
+                except OSError:
+                    if self._closing.is_set():
+                        break
+                    raise
+                for key, _mask in events:
+                    if key.fileobj is not listener:
+                        continue
+                    while True:
+                        try:
+                            conn, _peer = listener.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        self._admit(conn)
+        finally:
+            with contextlib.suppress(OSError):
+                selector.close()
+            self._selector = None
+
+    def _next_sid(self):
+        with self._sid_lock:
+            self._sid_counter += 1
+            return self._sid_counter
+
+    def _admit(self, conn):
+        with self._registry_lock:
+            if self._closing.is_set() or len(self._all_sessions) >= LIVE_MAX_CONNECTIONS:
+                # Cap reached (or shutting down): refuse the new TCP connection
+                # immediately.  The kernel may already have completed the
+                # handshake, but no session is registered or served.
+                with contextlib.suppress(OSError):
+                    conn.close()
+                return
+            session = _LiveSession(self._next_sid(), conn, self._routing_endpoint)
+            self._all_sessions.add(session)
+        thread = threading.Thread(
+            target=self._session_main, args=(session,),
+            name=f'live-tcp-{session.sid}', daemon=True,
+        )
+        session.thread = thread
+        thread.start()
+
+    def _bind_name(self, session, name):
+        with self._registry_lock:
+            if self._closing.is_set():
+                return False
+            if name in self._by_name:
+                return False
+            self._by_name[name] = session
+            session.name = name
+            # Connections that complete their first line after a switch has
+            # started belong to the target generation.
+            session.owner_endpoint = self._routing_endpoint
+            return True
+
+    def _drop_session(self, session):
+        with self._registry_lock:
+            self._all_sessions.discard(session)
+            if session.name is not None and self._by_name.get(session.name) is session:
+                del self._by_name[session.name]
+        session.alive = False
+
+    def _session_main(self, session):
+        try:
+            while not self._closing.is_set():
+                try:
+                    chunk = session.sock.recv(65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                session.buf.extend(chunk)
+                self._drain_buffer(session)
+        except _LiveProtocolError:
+            # Invalid framing or an over-long line: the contract only covers
+            # valid input, so closing the offending connection is sufficient.
+            pass
+        except Exception:
+            traceback.print_exc()
+        finally:
+            self._drop_session(session)
+            session.close_endpoints()
+
+    def _drain_buffer(self, session):
+        while True:
+            if session.name is None:
+                name_bytes = _extract_line(session.buf, 64)
+                if name_bytes is None:
+                    return
+                try:
+                    name = name_bytes.decode('ascii')
+                except UnicodeDecodeError as exc:
+                    raise _LiveProtocolError('session name is not ASCII') from exc
+                if LIVE_NAME_RE.fullmatch(name) is None:
+                    raise _LiveProtocolError(f'invalid session name {name!r}')
+                if not self._bind_name(session, name):
+                    # Duplicate name among current connections (or closing).
+                    raise _LiveProtocolError(f'duplicate session name {name!r}')
+            frame = _extract_line(session.buf, LIVE_MAX_FRAME)
+            if frame is None:
+                return
+            self._dispatch(session, frame)
+
+    def _dispatch(self, session, frame):
+        # Serialise the whole request cycle per connection so state updates
+        # and responses stay in TCP stream order and switch() observes a
+        # quiescent boundary after the last completed request.
+        with session.turn:
+            if self._closing.is_set() or not session.alive:
+                return
+            tunnel = session.tunnel
+            if tunnel is None:
+                tunnel = _WorkerTunnel.connect(session.owner_endpoint)
+                tunnel.hello(session.name.encode('ascii'))
+                session.tunnel = tunnel
+            new_state, response = tunnel.request(frame)
+            session.state = new_state
+            session.sock.sendall(response + b'\n')
+
+    # ------------------------------------------------------------- switch
+
+    def switch(self, commit, endpoint):
+        """Migrate every currently named, still-connected session.
+
+        ``commit`` must equal the real commit the deployment ``ref`` points
+        at right now (the ref is read afresh); otherwise :class:`Rejected`
+        is raised and no routing changes.  ``endpoint`` is the ready Unix
+        socket of the worker for that commit.
+
+        Returns ``{session_name: 'moved' | 'retained'}`` for every identified
+        session still connected when the decision is made.  At most one
+        switch may be in progress at a time.
+        """
+        if isinstance(commit, bool) or not isinstance(commit, str) \
+                or SHA.fullmatch(commit) is None:
+            raise ValueError('commit must be a full 40- or 64-hex Git commit id')
+        target = os.fspath(endpoint)
+        if not isinstance(target, str) or not target or '\x00' in target:
+            raise ValueError('endpoint must be a non-empty Unix socket path')
+
+        if not self._switch_guard.acquire(blocking=False):
+            raise RuntimeError('another LiveSwitch.switch call is in progress')
+        try:
+            real_commit = self._promoter.read(self.ref)
+            if commit != real_commit:
+                raise Rejected(
+                    f'switch target {commit[:12]} does not match the real ref '
+                    f'{self.ref}={real_commit[:12]}'
+                )
+
+            with self._registry_lock:
+                # New first-line handshakes from this instant route to the
+                # target; the snapshot below is the pre-switch population.
+                # Sorting makes the migration order deterministic while each
+                # session's data plane stays independent (per-session threads
+                # and locks), so traffic on already-decided or not-yet-visited
+                # sessions never waits on another session's migration.
+                self._routing_endpoint = target
+                snapshot = sorted(
+                    (session for session in self._all_sessions
+                     if session.name is not None and session.alive),
+                    key=lambda session: session.name,
+                )
+
+            result = {}
+            for session in snapshot:
+                decision = self._migrate_session(session, target)
+                if decision is not None:
+                    result[session.name] = decision
+            return result
+        finally:
+            self._switch_guard.release()
+
+    def _migrate_session(self, session, target_endpoint):
+        # Acquiring the per-session turn waits for any request already handed
+        # to the old worker to finish (its response has been written and the
+        # carried state updated).  Half frames never occupy the turn: they
+        # remain in session.buf / the kernel socket buffer and travel with the
+        # same session object regardless of the decision.
+        with session.turn:
+            if not session.alive or self._closing.is_set():
+                return None
+            carried_state = session.state
+
+            probe = _WorkerTunnel.connect(target_endpoint)
+            try:
+                accepted = probe.resume(session.name, carried_state)
+            except BaseException:
+                probe.close()
+                raise
+
+            if accepted:
+                old_tunnel = session.tunnel
+                session.tunnel = probe
+                session.owner_endpoint = target_endpoint
+                # The target worker adopted exactly the carried state.
+                session.state = carried_state
+                if old_tunnel is not None:
+                    old_tunnel.close()
+                return LIVE_MOVED
+
+            probe.close()
+            # Rejected: keep the original tunnel (and its worker-side state),
+            # the frontend state cache and every buffered/partial byte.
+            return LIVE_RETAINED
+
+    # -------------------------------------------------------------- close
+
+    def close(self):
+        """Stop accepting and close every TCP connection this switch owns."""
+        self._closing.set()
+        with contextlib.suppress(OSError):
+            self._listener.close()
+        with self._registry_lock:
+            sessions = list(self._all_sessions)
+        for session in sessions:
+            session.close_endpoints()
+        # Pump threads unblock via shutdown(); wait briefly for orderly exit.
+        deadline = time.monotonic() + 2.0
+        for session in sessions:
+            thread = session.thread
+            if thread is not None and thread.is_alive():
+                thread.join(max(0.0, deadline - time.monotonic()))
 
 
 if __name__ == '__main__':  # pragma: no cover - internal detached worker entry

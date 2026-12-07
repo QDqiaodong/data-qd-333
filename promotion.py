@@ -13,6 +13,12 @@ block store inside ``root`` only.  Writes are serialised by the caller (and
 guarded by an advisory lock); readers in other processes see atomic metadata
 switches and immutable block files, so one ``read`` is always served from one
 published version.
+
+:class:`Rollout` plans minimum-wave compatible upgrades of up to eight
+``refs/heads/deploy/<name>`` ladders under pairwise version rules and applies
+each wave as one Git reference transaction.  Its lock-free ``snapshot`` reads
+never expose a torn wave, and a durable wave journal converges an interrupted
+publisher after a restart without rolling a visible new wave backwards.
 """
 
 import contextlib
@@ -24,7 +30,9 @@ import re
 import subprocess
 import tempfile
 import zlib
+from collections import deque
 from collections.abc import Mapping, Sequence
+from itertools import combinations
 from pathlib import Path
 
 
@@ -922,3 +930,638 @@ def _parse_delivery_reply(reply):
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise BadDelivery('block payload must be bytes-like')
     return digest, data
+
+
+# ---------------------------------------------------------------------------
+# Recoverable compatible release waves
+# ---------------------------------------------------------------------------
+
+#: A rollout names at most eight deployment short names.
+MAX_ROLLOUT_NAMES = 8
+#: Each ladder contains 2–4 commits in fast-forward lineage.
+MIN_LADDER_VERSIONS = 2
+MAX_LADDER_VERSIONS = 4
+#: A wave moves at most ``width`` names, where width is 1–3.
+MIN_WAVE_WIDTH = 1
+MAX_WAVE_WIDTH = 3
+
+#: Private Rollout state lives inside the Git directory (never the work tree).
+ROLLOUT_STATE_DIR = 'rollout'
+JOURNAL_NAME = 'journal.json'
+ADVANCE_LOCK_NAME = 'advance.lock'
+
+#: Return values of :meth:`Rollout.advance`.
+APPLIED = 'applied'
+UNSAFE = 'unsafe'
+STRANDED = 'stranded'
+DECLINED = 'declined'
+STALE = 'stale'
+
+
+def _validate_deploy_short_name(name):
+    """Validate a short name and its ``refs/heads/deploy/`` ref."""
+    if not isinstance(name, str) or not name:
+        raise ValueError('deployment short names must be non-empty strings')
+    # Reuse the strict deployment-ref grammar so a name can never escape the
+    # refs/heads/deploy/ namespace.
+    _validate_ref('refs/heads/deploy/' + name)
+    return name
+
+
+class Rollout:
+    """Plan and apply compatible multi-name deployment waves for one repo.
+
+    A *ladder* maps a deployment short name (the real ref
+    ``refs/heads/deploy/<name>``) to 2–4 distinct full commit ids arranged in
+    fast-forward lineage, oldest first.  *rules* map ordered short-name pairs
+    to the set of allowed ``(index_in_first_ladder, index_in_second_ladder)``
+    pairs; a name pair absent from ``rules`` is unrestricted.
+
+    All rules must hold for the current combination and after every wave.
+    Each wave moves at most ``width`` names, each by exactly one ladder step;
+    the goal is every ladder's last commit.
+
+    :meth:`plan` returns the minimum-wave schedule as nested tuples (the outer
+    tuple and every wave are tuples, names inside a wave sorted), ``()`` when
+    the real refs already form the safe target combination, or ``None`` when
+    no legal schedule exists.
+
+    :meth:`advance` applies one operator-submitted wave and returns one of
+    :data:`APPLIED`, :data:`UNSAFE`, :data:`STRANDED`, :data:`DECLINED` or
+    :data:`STALE`.  Each successful wave is written through one Git reference
+    transaction; a durable journal inside the Git directory lets a reopened
+    :class:`Rollout` converge an interrupted wave before judging the next one,
+    never moving a visible new wave backwards.
+
+    :meth:`snapshot` reads the real refs without taking the advance lock and
+    therefore stays readable while a wave transaction or its hooks are in
+    flight; a reader crossing a switch can only observe a complete old or new
+    wave.
+
+    The original :class:`Promoter` interface is unchanged and remains the
+    sanctioned writer for other processes during idle periods or approval.
+    """
+
+    def __init__(self, repository):
+        self.repository = Path(repository)
+        self._git_dir = None
+
+    # ------------------------------------------------------------- git plumbing
+
+    def _run_git(self, *args, input_text=None):
+        return subprocess.run(
+            ['git', '-C', str(self.repository), *args],
+            input=input_text,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+
+    def _git_directory(self):
+        if self._git_dir is None:
+            proc = self._run_git('rev-parse', '--absolute-git-dir')
+            if proc.returncode != 0:
+                raise Rejected(
+                    f'{self.repository} is not a Git repository: '
+                    f'{proc.stderr.strip() or proc.stdout.strip()}'
+                )
+            self._git_dir = Path(proc.stdout.strip())
+        return self._git_dir
+
+    def _state_directory(self):
+        directory = self._git_directory() / ROLLOUT_STATE_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def _journal_path(self):
+        return self._state_directory() / JOURNAL_NAME
+
+    @contextlib.contextmanager
+    def _serial_advance_lock(self):
+        """Serialise ``advance`` calls for this repository across processes."""
+        handle = open(self._state_directory() / ADVANCE_LOCK_NAME, 'a+b')
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
+    def _read_deploy_refs(self):
+        """Return ``{short_name: full_oid}`` for every real deploy ref."""
+        proc = self._run_git(
+            'for-each-ref', '--format=%(refname) %(objectname)',
+            'refs/heads/deploy',
+        )
+        if proc.returncode != 0:
+            raise Rejected(
+                f'cannot read deployment refs: '
+                f'{proc.stderr.strip() or proc.stdout.strip()}'
+            )
+        refs = {}
+        prefix = 'refs/heads/deploy/'
+        for line in proc.stdout.splitlines():
+            parts = line.split(' ', 1)
+            if len(parts) != 2:
+                continue
+            ref, oid = parts[0].strip(), parts[1].strip()
+            if ref.startswith(prefix) and SHA.fullmatch(oid):
+                refs[ref[len(prefix):]] = oid
+        return refs
+
+    def _transaction_update(self, new_by_name, old_by_name):
+        """Write several ref moves as ONE Git reference transaction.
+
+        The explicit ``start``/``prepare``/``commit`` stdin protocol makes
+        Git run the ``reference-transaction`` hook at the ``prepared`` and
+        ``committed`` phases; at ``committed`` every ref already has its new
+        value.  Every update carries its expected old value as a compare-and-
+        swap guard.
+        """
+        lines = ['start']
+        for name in sorted(new_by_name):
+            lines.append(
+                f'update refs/heads/deploy/{name} '
+                f'{new_by_name[name]} {old_by_name[name]}'
+            )
+        lines.append('prepare')
+        lines.append('commit')
+        proc = self._run_git('update-ref', '--stdin', input_text='\n'.join(lines) + '\n')
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or '').strip()
+            raise Rejected(f'Git reference transaction failed: {detail}')
+        return proc
+
+    # ------------------------------------------------------------ validation
+
+    @classmethod
+    def _normalize_ladders(cls, ladders):
+        if not isinstance(ladders, Mapping):
+            raise ValueError('ladders must be a mapping of short name to commit sequence')
+        if not 1 <= len(ladders) <= MAX_ROLLOUT_NAMES:
+            raise ValueError(f'ladders must map 1–{MAX_ROLLOUT_NAMES} short names')
+        normalized = {}
+        for name, ladder in ladders.items():
+            _validate_deploy_short_name(name)
+            if isinstance(ladder, (str, bytes)) or not isinstance(ladder, Sequence):
+                raise ValueError(
+                    f'ladder for {name!r} must be a sequence of 2–4 full commit ids'
+                )
+            commits = tuple(ladder)
+            if not MIN_LADDER_VERSIONS <= len(commits) <= MAX_LADDER_VERSIONS:
+                raise ValueError(
+                    f'ladder for {name!r} must contain '
+                    f'{MIN_LADDER_VERSIONS}–{MAX_LADDER_VERSIONS} distinct commits'
+                )
+            seen = set()
+            for oid in commits:
+                if not isinstance(oid, str) or not SHA.fullmatch(oid):
+                    raise ValueError(
+                        f'ladder for {name!r} contains an invalid full commit id: {oid!r}'
+                    )
+                if oid in seen:
+                    raise ValueError(f'ladder for {name!r} must contain distinct commits')
+                seen.add(oid)
+            normalized[name] = commits
+        return normalized
+
+    @staticmethod
+    def _normalize_width(width):
+        if isinstance(width, bool) or not isinstance(width, int):
+            raise ValueError('width must be an integer in 1–3')
+        if not MIN_WAVE_WIDTH <= width <= MAX_WAVE_WIDTH:
+            raise ValueError(f'width must be in {MIN_WAVE_WIDTH}–{MAX_WAVE_WIDTH}')
+        return width
+
+    @classmethod
+    def _normalize_rules(cls, rules, ladders):
+        if not isinstance(rules, Mapping):
+            raise ValueError('rules must be a mapping of name pairs to allowed index pairs')
+        normalized = []
+        for pair, allowed in rules.items():
+            if (
+                isinstance(pair, (str, bytes))
+                or not isinstance(pair, Sequence)
+                or len(pair) != 2
+            ):
+                raise ValueError('each rules key must be a (short_name, short_name) pair')
+            first, second = pair
+            _validate_deploy_short_name(first)
+            _validate_deploy_short_name(second)
+            if first not in ladders or second not in ladders:
+                raise ValueError(f'rule pair {pair!r} references a name absent from ladders')
+            if isinstance(allowed, (str, bytes)):
+                raise ValueError('a rule value must be a collection of (index, index) pairs')
+            try:
+                raw_pairs = tuple(allowed)
+            except TypeError as exc:
+                raise ValueError('a rule value must be a collection of index pairs') from exc
+            allowed_set = set()
+            for index_pair in raw_pairs:
+                if (
+                    isinstance(index_pair, (str, bytes))
+                    or not isinstance(index_pair, Sequence)
+                    or len(index_pair) != 2
+                ):
+                    raise ValueError(f'invalid allowed version pair: {index_pair!r}')
+                first_index, second_index = index_pair
+                if (
+                    isinstance(first_index, bool) or isinstance(second_index, bool)
+                    or not isinstance(first_index, int) or not isinstance(second_index, int)
+                ):
+                    raise ValueError(f'rule indices must be integers: {index_pair!r}')
+                if not 0 <= first_index < len(ladders[first]):
+                    raise ValueError(
+                        f'rule index {first_index} out of range for ladder {first!r}'
+                    )
+                if not 0 <= second_index < len(ladders[second]):
+                    raise ValueError(
+                        f'rule index {second_index} out of range for ladder {second!r}'
+                    )
+                allowed_set.add((first_index, second_index))
+            normalized.append((first, second, frozenset(allowed_set)))
+        return tuple(normalized)
+
+    def _verify_ladder_commits_exist(self, ladders):
+        oids = [oid for ladder in ladders.values() for oid in ladder]
+        proc = self._run_git('cat-file', '--batch-check', input_text='\n'.join(oids) + '\n')
+        if proc.returncode != 0:
+            raise Rejected(f'cannot inspect ladder commits: {proc.stderr.strip()}')
+        types = {}
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                types[parts[0]] = parts[1]
+        for oid in oids:
+            if types.get(oid) != 'commit':
+                raise ValueError(f'ladder entry {oid} is not an existing Git commit')
+
+        # Every adjacent pair must be an ancestor pair, i.e. the ladder is a
+        # genuine fast-forward lineage in oldest-first order.
+        for name, ladder in ladders.items():
+            for older, newer in zip(ladder, ladder[1:]):
+                ancestry = self._run_git('merge-base', '--is-ancestor', older, newer)
+                if ancestry.returncode == 1:
+                    raise ValueError(
+                        f'ladder {name!r} is not in fast-forward lineage: '
+                        f'{older[:12]} is not an ancestor of {newer[:12]}'
+                    )
+                if ancestry.returncode != 0:
+                    raise Rejected(
+                        f'cannot verify ladder lineage for {name!r}: '
+                        f'{ancestry.stderr.strip() or ancestry.stdout.strip()}'
+                    )
+
+    def _prepare_topology(self, ladders, rules, width):
+        ladders = self._normalize_ladders(ladders)
+        width = self._normalize_width(width)
+        rules_norm = self._normalize_rules(rules, ladders)
+        self._verify_ladder_commits_exist(ladders)
+        order = tuple(sorted(ladders))
+        position = {name: index for index, name in enumerate(order)}
+        return ladders, rules_norm, width, order, position
+
+    @staticmethod
+    def _normalize_wave(wave, ladders, width):
+        if isinstance(wave, (str, bytes)) or not isinstance(wave, Sequence):
+            raise ValueError('wave must be a sequence of deployment short names')
+        names = tuple(wave)
+        if not 1 <= len(names) <= width:
+            raise ValueError(f'a wave must contain 1–{width} distinct names')
+        seen = set()
+        for name in names:
+            _validate_deploy_short_name(name)
+            if name not in ladders:
+                raise ValueError(f'wave name {name!r} is not part of ladders')
+            if name in seen:
+                raise ValueError(f'duplicate name in wave: {name!r}')
+            seen.add(name)
+        # Waves are always presented and applied in sorted name order.
+        return tuple(sorted(names))
+
+    # ------------------------------------------------------------- planning
+
+    @staticmethod
+    def _rules_hold(state, position, rules):
+        for first, second, allowed in rules:
+            if (state[position[first]], state[position[second]]) not in allowed:
+                return False
+        return True
+
+    @staticmethod
+    def _successors(state, order, ladders, width):
+        """Yield ``(next_state, sorted_wave)`` for every legal single wave."""
+        eligible = [
+            index
+            for index, name in enumerate(order)
+            if state[index] < len(ladders[name]) - 1
+        ]
+        for size in range(1, min(width, len(eligible)) + 1):
+            for chosen in combinations(eligible, size):
+                next_state = list(state)
+                for index in chosen:
+                    next_state[index] += 1
+                # ``chosen`` is ascending positions, so the wave is sorted.
+                wave = tuple(order[index] for index in chosen)
+                yield tuple(next_state), wave
+
+    def _search_plan(self, start, goal, order, position, rules, width, ladders):
+        """BFS for the minimum-wave schedule; ``None`` when the goal is unreachable."""
+        if start == goal:
+            return ()
+        if not self._rules_hold(start, position, rules):
+            return None
+        parent = {start: None}
+        edge_wave = {}
+        queue = deque([start])
+        while queue:
+            state = queue.popleft()
+            for next_state, wave in self._successors(state, order, ladders, width):
+                if next_state in parent:
+                    continue
+                if not self._rules_hold(next_state, position, rules):
+                    continue
+                parent[next_state] = state
+                edge_wave[next_state] = wave
+                if next_state == goal:
+                    waves = []
+                    cursor = next_state
+                    while cursor != start:
+                        waves.append(edge_wave[cursor])
+                        cursor = parent[cursor]
+                    waves.reverse()
+                    return tuple(waves)
+                queue.append(next_state)
+        return None
+
+    def _current_indices(self, ladders, order, refs):
+        """Map the real refs to ladder indices; Rejected when a ref is off-ladder."""
+        indices = []
+        for name in order:
+            oid = refs.get(name)
+            ladder = ladders[name]
+            if oid is None or oid not in ladder:
+                raise Rejected(
+                    f'real ref refs/heads/deploy/{name}={oid!r} is not one of '
+                    f'the commits in its ladder'
+                )
+            indices.append(ladder.index(oid))
+        return tuple(indices)
+
+    def plan(self, ladders, rules, width):
+        """Return the minimum-wave plan, ``()`` at the safe target, else ``None``.
+
+        The current combination is read from the real ``refs/heads/deploy/*``
+        references.  The result is a tuple of waves; each wave is a tuple of
+        names sorted lexicographically.  Among equally short plans any is
+        accepted by the contract; this implementation is deterministic.
+        """
+        ladders, rules_norm, width, order, position = self._prepare_topology(
+            ladders, rules, width
+        )
+        refs = self._read_deploy_refs()
+        current = self._current_indices(ladders, order, refs)
+        goal = tuple(len(ladders[name]) - 1 for name in order)
+
+        # Rules must already hold at the current combination; otherwise no
+        # legal plan can start from the real state.
+        if not self._rules_hold(current, position, rules_norm):
+            return None
+        if current == goal:
+            return ()
+        return self._search_plan(
+            current, goal, order, position, rules_norm, width, ladders
+        )
+
+    # -------------------------------------------------------------- snapshot
+
+    def snapshot(self, names):
+        """Return ``{short_name: commit_oid}`` for the listed deployment names.
+
+        Pure lock-free reads of the real refs.  If a wave journal is present
+        because a writer is mid-switch or died mid-wave, a torn observed mix
+        is resolved to the complete new wave recorded by the journal; the
+        next :meth:`advance` converges the real refs to exactly those commits.
+        This never blocks on the publisher or on a Git hook.
+        """
+        if isinstance(names, (str, bytes)):
+            raise ValueError('names must be a sequence of deployment short names')
+        try:
+            requested = list(names)
+        except TypeError as exc:
+            raise ValueError('names must be a sequence of deployment short names') from exc
+        if not 1 <= len(requested) <= MAX_ROLLOUT_NAMES:
+            raise ValueError(f'snapshot expects 1–{MAX_ROLLOUT_NAMES} names')
+
+        ordered = []
+        seen = set()
+        for name in requested:
+            _validate_deploy_short_name(name)
+            if name not in seen:
+                seen.add(name)
+                ordered.append(name)
+
+        refs = self._read_deploy_refs()
+        result = {}
+        for name in ordered:
+            oid = refs.get(name)
+            if oid is None:
+                raise Rejected(f'deployment ref refs/heads/deploy/{name} does not exist')
+            result[name] = oid
+
+        try:
+            journal = _read_json(self._journal_path(), None)
+        except (ValueError, OSError):
+            journal = None
+        if isinstance(journal, Mapping):
+            result = self._journal_consistent_view(ordered, result, journal)
+        return result
+
+    @staticmethod
+    def _journal_consistent_view(names, observed, journal):
+        before = journal.get('combo_before')
+        after = journal.get('combo_after')
+        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+            return observed
+        governed = [name for name in names if isinstance(after.get(name), str)]
+        if not governed:
+            return observed
+        matches_before = all(observed[name] == before.get(name) for name in governed)
+        matches_after = all(observed[name] == after[name] for name in governed)
+        if matches_before or matches_after:
+            # The real refs already present a complete old or new wave.
+            return observed
+        # Torn read across the per-ref renames, or a crashed partial wave:
+        # expose the complete new logical wave (recovery converges forward).
+        resolved = dict(observed)
+        for name in governed:
+            resolved[name] = after[name]
+        return resolved
+
+    # --------------------------------------------------------------- advance
+
+    def _converge_journal(self):
+        """Finish an interrupted wave so real refs match its logical combination.
+
+        Called while holding the advance lock at the start of every
+        :meth:`advance`.  A journaled participating ref is either still at its
+        pre-wave value or already at the wave target; the remaining moves are
+        written in one transaction.  A ref at any other value is an
+        inconsistent state and raises :class:`Rejected` rather than being
+        overwritten.
+        """
+        journal = _read_json(self._journal_path(), None)
+        if not isinstance(journal, Mapping):
+            return
+        wave = journal.get('wave')
+        old_values = journal.get('old')
+        new_values = journal.get('new')
+        if not isinstance(wave, Sequence) or isinstance(wave, (str, bytes)) \
+                or not isinstance(old_values, Mapping) or not isinstance(new_values, Mapping):
+            # An unrecognisable journal cannot drive convergence; leave it for
+            # inspection rather than guessing.
+            raise Rejected('rollout journal is unreadable or malformed')
+
+        refs = self._read_deploy_refs()
+        updates_new = {}
+        updates_old = {}
+        for name in wave:
+            target = new_values.get(name)
+            previous = old_values.get(name)
+            if not isinstance(name, str) or not isinstance(target, str):
+                raise Rejected('rollout journal contains an invalid wave entry')
+            current = refs.get(name)
+            if current == target:
+                continue
+            if current != previous:
+                raise Rejected(
+                    f'interrupted wave cannot converge {name!r}: ref is at {current!r}, '
+                    f'expected either {previous!r} or the wave target {target!r}'
+                )
+            updates_new[name] = target
+            updates_old[name] = current
+
+        if updates_new:
+            self._transaction_update(updates_new, updates_old)
+        with contextlib.suppress(OSError):
+            os.unlink(self._journal_path())
+
+    def advance(self, ladders, rules, width, wave, approve=None):
+        """Submit and (after optional approval) apply one operator wave.
+
+        Returns one of ``"applied"``, ``"unsafe"``, ``"stranded"``,
+        ``"declined"`` or ``"stale"``.  ``approve``, when given, is called
+        once with the sorted wave tuple after all pre-checks pass and before
+        any ref is written; a false return gives ``"declined"`` and an
+        exception propagates unchanged.  Refs of wave participants are
+        compared across the approval call; any change yields ``"stale"`` and
+        writes nothing.
+        """
+        ladders, rules_norm, width, order, position = self._prepare_topology(
+            ladders, rules, width
+        )
+        if approve is not None and not callable(approve):
+            raise ValueError('approve must be callable or None')
+        wave_names = self._normalize_wave(wave, ladders, width)
+        goal = tuple(len(ladders[name]) - 1 for name in order)
+
+        with self._serial_advance_lock():
+            # Recover any wave left unfinished by a killed publisher first.
+            self._converge_journal()
+
+            refs = self._read_deploy_refs()
+            current = self._current_indices(ladders, order, refs)
+
+            if not self._rules_hold(current, position, rules_norm):
+                return UNSAFE
+
+            next_state = list(current)
+            for name in wave_names:
+                index = position[name]
+                if next_state[index] >= len(ladders[name]) - 1:
+                    raise ValueError(
+                        f'wave {wave_names!r} advances {name!r} past its ladder top'
+                    )
+                next_state[index] += 1
+            next_state = tuple(next_state)
+
+            if not self._rules_hold(next_state, position, rules_norm):
+                return UNSAFE
+
+            # The next combination must still be able to reach every top.
+            if self._search_plan(
+                next_state, goal, order, position, rules_norm, width, ladders
+            ) is None:
+                return STRANDED
+
+            if approve is not None:
+                before = {name: refs[name] for name in wave_names}
+                # Approval runs with the advance lock held; other processes may
+                # still write through the original Promoter during this window.
+                decision = approve(wave_names)
+                if not decision:
+                    return DECLINED
+
+                after_refs = self._read_deploy_refs()
+                for name in wave_names:
+                    if after_refs.get(name) != before[name]:
+                        # A participating ref moved during approval; never write.
+                        return STALE
+                refs = after_refs
+                current = self._current_indices(ladders, order, refs)
+
+                # Non-participating refs may have moved during approval too;
+                # re-run the compatibility and viability gates on the fresh state.
+                if not self._rules_hold(current, position, rules_norm):
+                    return UNSAFE
+                next_state = list(current)
+                for name in wave_names:
+                    next_state[position[name]] += 1
+                next_state = tuple(next_state)
+                if not self._rules_hold(next_state, position, rules_norm):
+                    return UNSAFE
+                if self._search_plan(
+                    next_state, goal, order, position, rules_norm, width, ladders
+                ) is None:
+                    return STRANDED
+
+            combo_before = {name: refs[name] for name in order}
+            combo_after = dict(combo_before)
+            new_by_name = {}
+            old_by_name = {}
+            for name in wave_names:
+                index = position[name]
+                old_oid = refs[name]
+                new_oid = ladders[name][current[index] + 1]
+                new_by_name[name] = new_oid
+                old_by_name[name] = old_oid
+                combo_after[name] = new_oid
+
+            # Durable intent before the ref transaction: a kill at any point
+            # leaves enough information for _converge_journal() to finish.
+            journal = {
+                'version': 1,
+                'wave': list(wave_names),
+                'old': dict(old_by_name),
+                'new': dict(new_by_name),
+                'combo_before': combo_before,
+                'combo_after': combo_after,
+            }
+            _atomic_write_json(self._journal_path(), journal)
+
+            self._transaction_update(new_by_name, old_by_name)
+
+            final_refs = self._read_deploy_refs()
+            for name, new_oid in new_by_name.items():
+                if final_refs.get(name) != new_oid:
+                    # The journal remains and the next advance converges.
+                    raise Rejected(
+                        f'wave transaction left {name!r} at '
+                        f'{final_refs.get(name)!r}, expected {new_oid!r}'
+                    )
+
+            with contextlib.suppress(OSError):
+                os.unlink(self._journal_path())
+            return APPLIED

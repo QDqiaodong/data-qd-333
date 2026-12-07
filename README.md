@@ -21,6 +21,71 @@ Expected demonstration output
 fast_forward=accepted divergent_commit=rejected stale_baseline=rejected ref=retained
 ```
 
+## Recoverable compatible release waves (`Rollout`)
+
+`Rollout(repository)` plans and applies coordinated upgrades of up to eight
+deployment short names whose real refs are `refs/heads/deploy/<name>`.
+
+A *ladder* maps a short name to 2–4 distinct full commit ids in oldest-first
+fast-forward lineage.  `rules` maps ordered name pairs (for example
+`('api', 'worker')`) to the set of allowed `(index_in_first_ladder,
+index_in_second_ladder)` version pairs; an unlisted name pair is
+unrestricted.  `width` is 1–3: each wave moves at most `width` names, each by
+exactly one ladder step, and every rule must hold for the current combination
+and after every wave.
+
+```python
+from promotion import Rollout
+
+rollout = Rollout(repo)
+plan = rollout.plan(
+    {'api': (api0, api1, api2), 'worker': (w0, w1, w2, w3)},
+    {('api', 'worker'): {(0, 0), (1, 0), (0, 1), (0, 2), (1, 2), (2, 3)}},
+    2,
+)
+# (('worker',), ('api', 'worker'), ('api', 'worker'))
+```
+
+`plan` reads the real refs, returns the minimum-wave schedule as nested
+tuples with wave names sorted, returns `()` when the safe target combination
+is already deployed, and `None` when no legal schedule exists.  Malformed
+arguments raise `ValueError`; a real ref whose commit is not one of its
+ladder entries raises `Rejected`.
+
+`advance(ladders, rules, width, wave, approve=None)` submits one wave and
+returns one of:
+
+- `'applied'` — the wave was written through one `git update-ref --stdin`
+  reference transaction (all participating refs carry CAS old values);
+- `'unsafe'` — the current or next combination violates a rule (no approval);
+- `'stranded'` — the next combination is compatible but cannot reach every
+  ladder top under the width/rules (no approval);
+- `'declined'` — `approve(wave)` returned false;
+- `'stale'` — a participating ref changed while approval was running; no ref
+  is written.
+
+An approval exception propagates unchanged.  `advance` calls for one repository
+are serialised by an advisory lock inside `<git-dir>/rollout/`; other
+processes may still write during idle time or the approval window through the
+original `Promoter.promote` (they must keep the combination compatible).
+
+`snapshot(names)` returns `{short_name: commit}` straight from the real refs
+without taking the advance lock, so independent processes can read while a
+wave transaction or its `reference-transaction` (`committed` phase) hook is
+running or paused.  A reader crossing a switch only ever sees a complete old
+or new wave; when the `committed` hook starts, every ref already carries the
+complete new wave.  A durable `journal.json` records each wave's old/new
+combination before its transaction: a publisher killed at any point leaves
+`snapshot` readable, and the next `advance` first converges the unfinished
+wave forward to the recorded combination (never rolling a visible new wave
+back) before judging the new wave.
+
+Run the Rollout tests with the rest of the regression suite:
+
+```sh
+python3 -B -m unittest -v
+```
+
 ## Offline file delivery and disk-bounded nodes
 
 `Promoter.offer(ref, paths)` captures a delivery from the commit the deployment

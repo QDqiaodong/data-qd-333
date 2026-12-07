@@ -19,6 +19,15 @@ published version.
 each wave as one Git reference transaction.  Its lock-free ``snapshot`` reads
 never expose a torn wave, and a durable wave journal converges an interrupted
 publisher after a restart without rolling a visible new wave backwards.
+
+:class:`Preflight` runs 1–8 caller-authorised local check executables for
+candidate commits with 1–4 cross-process slots.  Each ``(commit, check)``
+identity is admitted at most once into durable ``<git-dir>/preflight`` state;
+a detached reaper launches the configured program directly (no shell, no
+caller arguments, ``RELEASE_REPO``/``RELEASE_COMMIT`` in the environment),
+records the real exit result and releases the slot when the check exits.
+``Preflight.publish`` then drives the original :meth:`Promoter.promote`
+lineage and compare-and-swap rules only for a passed identity.
 """
 
 import contextlib
@@ -28,7 +37,10 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import zlib
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -1565,3 +1577,522 @@ class Rollout:
             with contextlib.suppress(OSError):
                 os.unlink(self._journal_path())
             return APPLIED
+
+
+# ---------------------------------------------------------------------------
+# Shared local release preflight checks and Git admission
+# ---------------------------------------------------------------------------
+
+#: A check short name is 1–64 ASCII letters, digits or hyphens.
+PREFLIGHT_CHECK_NAME_RE = re.compile(r'[A-Za-z0-9-]{1,64}\Z')
+#: One Preflight serves at most eight named checks.
+MAX_PREFLIGHT_CHECKS = 8
+#: At most 64 distinct ``(candidate, check)`` identities are ever admitted.
+MAX_PREFLIGHT_IDENTITIES = 64
+#: Concurrency slot range.
+MIN_PREFLIGHT_SLOTS = 1
+MAX_PREFLIGHT_SLOTS = 4
+
+#: Durable state lives inside the trusted repository's Git directory.
+PREFLIGHT_STATE_DIR = 'preflight'
+PREFLIGHT_STATE_NAME = 'state.json'
+PREFLIGHT_LOCK_NAME = 'state.lock'
+PREFLIGHT_LAUNCH_DIR = 'launch'
+PREFLIGHT_LOG_DIR = 'logs'
+PREFLIGHT_WORKER_FLAG = '--preflight-worker'
+#: How long the first starter waits for its detached reaper to confirm launch.
+PREFLIGHT_LAUNCH_TIMEOUT = 30.0
+
+#: Public ``start``/``status``/``publish`` outcomes.
+PREFLIGHT_RUNNING = 'running'
+PREFLIGHT_PASSED = 'passed'
+PREFLIGHT_FAILED = 'failed'
+PREFLIGHT_MISSING = 'missing'
+PREFLIGHT_BUSY = 'busy'
+PREFLIGHT_APPLIED = 'applied'
+
+
+def _pid_is_alive(pid):
+    """Return whether a process id currently exists (false for bad ids)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The process exists but is owned by another user.
+        return True
+    except OSError:
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def _preflight_file_lock(lock_path):
+    """Cross-process exclusive flock serialising preflight state updates."""
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, 'a+b')
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield handle
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+def _preflight_load_state(state_path):
+    try:
+        data = _read_json(state_path, None)
+    except (ValueError, OSError):
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get('identities'), dict):
+        return {'version': 1, 'identities': {}}
+    return data
+
+
+def _preflight_identity_key(target, check):
+    # Unit separator cannot occur in a full hex id or a grammar-valid name.
+    return target + '\x1f' + check
+
+
+def _preflight_token(key):
+    return hashlib.sha256(key.encode('utf-8')).hexdigest()
+
+
+def _preflight_worker_update(state_dir, key, **changes):
+    """Apply one atomic record update from a detached reaper worker."""
+    state_dir = Path(state_dir)
+    state_path = state_dir / PREFLIGHT_STATE_NAME
+    with _preflight_file_lock(state_dir / PREFLIGHT_LOCK_NAME):
+        state = _preflight_load_state(state_path)
+        record = state['identities'].get(key)
+        if not isinstance(record, dict):
+            # The admitting starter always creates the record first; this
+            # fallback keeps the worker's real result even if that vanished.
+            record = {'target': None, 'check': None}
+            state['identities'][key] = record
+        record.update(changes)
+        record['updated_at'] = time.time()
+        _atomic_write_json(state_path, state)
+
+
+def _preflight_worker_run(state_dir, check_name, executable, repo_abs, target):
+    """Detached reaper: launch exactly the configured check and record its result.
+
+    The check is started directly (no shell, no caller arguments) with its
+    working directory set to the executable's directory and only the two
+    required release variables added to the inherited environment.  This
+    process is the check's parent and therefore can collect the real exit
+    status; it is spawned in its own session so killing the dispatcher that
+    called ``start`` cannot take the check or this reaper down.
+    """
+    key = _preflight_identity_key(target, check_name)
+    state_dir = Path(state_dir)
+    launch_dir = state_dir / PREFLIGHT_LAUNCH_DIR
+    log_dir = state_dir / PREFLIGHT_LOG_DIR
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    token = _preflight_token(key)
+    marker_path = launch_dir / f'{token}.json'
+    check_log_path = log_dir / f'{token}.check.log'
+
+    def write_marker(payload):
+        _atomic_write_json(marker_path, payload)
+
+    try:
+        log_handle = open(check_log_path, 'ab')
+    except OSError:
+        log_handle = open(os.devnull, 'ab')
+
+    environment = dict(os.environ)
+    environment['RELEASE_REPO'] = repo_abs
+    environment['RELEASE_COMMIT'] = target
+
+    try:
+        proc = subprocess.Popen(
+            [executable],
+            cwd=str(Path(executable).parent),
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except BaseException as exc:  # failure to start is a real failed result
+        with contextlib.suppress(OSError):
+            log_handle.close()
+        error = f'{type(exc).__name__}: {exc}'
+        _preflight_worker_update(
+            state_dir, key,
+            target=target, check=check_name,
+            state=PREFLIGHT_FAILED, launched=False,
+            check_pid=None, worker_pid=os.getpid(), exit_code=None, error=error,
+        )
+        with contextlib.suppress(OSError):
+            write_marker({'error': error})
+        return
+
+    try:
+        _preflight_worker_update(
+            state_dir, key,
+            target=target, check=check_name,
+            state=PREFLIGHT_RUNNING, launched=True,
+            check_pid=proc.pid, worker_pid=os.getpid(), error=None,
+        )
+        # The marker is the starter's confirmation that the check exists.
+        write_marker({'pid': proc.pid, 'worker_pid': os.getpid(), 'check': check_name})
+        return_code = proc.wait()
+    finally:
+        with contextlib.suppress(OSError):
+            log_handle.close()
+
+    result_state = PREFLIGHT_PASSED if return_code == 0 else PREFLIGHT_FAILED
+    _preflight_worker_update(
+        state_dir, key,
+        target=target, check=check_name,
+        state=result_state,
+        exit_code=return_code,
+        error=None if return_code == 0 else f'check exited with code {return_code}',
+        finished_at=time.time(),
+    )
+
+
+def _preflight_worker_main(argv):
+    # argv: <state_dir> <check_name> <executable> <repo_abs> <target>
+    if len(argv) != 5:
+        raise SystemExit(f'usage: promotion.py {PREFLIGHT_WORKER_FLAG} '
+                         '<state_dir> <check> <exe> <repo> <target>')
+    state_dir, check_name, executable, repo_abs, target = argv
+    _preflight_worker_run(state_dir, check_name, executable, repo_abs, target)
+
+
+class Preflight:
+    """Shared, restartable local release checks for one trusted Git repository.
+
+    A *check* is one named, caller-authorised local executable mapped in
+    ``checks`` (1–8 short names of ``[A-Za-z0-9-]{1,64}`` to absolute paths
+    outside the repository).  ``slots`` (1–4) bounds the number of checks
+    actually running at once across every process sharing this repository.
+
+    Every admitted ``(target_commit, check_name)`` identity is recorded in
+    ``<git-dir>/preflight/state.json`` and executed at most once: a detached
+    reaper launches the configured program directly with ``RELEASE_REPO`` and
+    ``RELEASE_COMMIT``, records the real exit status and returns the slot when
+    the check exits.  Results survive the death of the calling process and a
+    reopened :class:`Preflight` never starts the same identity again.
+    """
+
+    def __init__(self, repository, checks, slots):
+        try:
+            repository_text = os.fspath(repository)
+        except TypeError as exc:
+            raise ValueError('repository must be a path to a Git repository') from exc
+        if not isinstance(repository_text, str) or not repository_text:
+            raise ValueError('repository must be a non-empty path string')
+        self.repository = Path(os.path.abspath(repository_text))
+
+        if isinstance(slots, bool) or not isinstance(slots, int):
+            raise ValueError('slots must be an integer in 1..4')
+        if not MIN_PREFLIGHT_SLOTS <= slots <= MAX_PREFLIGHT_SLOTS:
+            raise ValueError('slots must be an integer in 1..4')
+        self.slots = slots
+
+        if not isinstance(checks, Mapping):
+            raise ValueError('checks must be a mapping of short name to executable path')
+        if not 1 <= len(checks) <= MAX_PREFLIGHT_CHECKS:
+            raise ValueError(f'checks must map 1–{MAX_PREFLIGHT_CHECKS} short names')
+
+        normalised = {}
+        for name, executable in checks.items():
+            if not isinstance(name, str) or PREFLIGHT_CHECK_NAME_RE.fullmatch(name) is None:
+                raise ValueError(
+                    f'invalid check short name {name!r}: '
+                    'must be 1–64 ASCII letters, digits or hyphens'
+                )
+            try:
+                executable_text = os.fspath(executable)
+            except TypeError as exc:
+                raise ValueError(
+                    f'check {name!r} executable must be an absolute path string'
+                ) from exc
+            if not isinstance(executable_text, str) or not executable_text:
+                raise ValueError(f'check {name!r} executable must be a non-empty path string')
+            if '\x00' in executable_text or not os.path.isabs(executable_text):
+                raise ValueError(
+                    f'check {name!r} executable must be an absolute path to a local program'
+                )
+            normalised[name] = executable_text
+        self.checks = normalised
+
+        self._state_dir = None
+        self._promoter = Promoter(self.repository)
+
+    # ------------------------------------------------------------- state dir
+
+    def _state_directory(self):
+        if self._state_dir is None:
+            proc = subprocess.run(
+                ['git', '-C', str(self.repository), 'rev-parse', '--absolute-git-dir'],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or '').strip()
+                raise ValueError(
+                    f'{self.repository} is not a usable Git repository: {detail}'
+                )
+            directory = Path(proc.stdout.strip()) / PREFLIGHT_STATE_DIR
+            (directory / PREFLIGHT_LAUNCH_DIR).mkdir(parents=True, exist_ok=True)
+            (directory / PREFLIGHT_LOG_DIR).mkdir(parents=True, exist_ok=True)
+            self._state_dir = directory
+        return self._state_dir
+
+    @staticmethod
+    def _key(target, check):
+        return _preflight_identity_key(target, check)
+
+    @staticmethod
+    def _validate_identity(target, check):
+        if not isinstance(target, str) or SHA.fullmatch(target) is None:
+            raise ValueError('target must be a full 40- or 64-hex Git commit id')
+        if not isinstance(check, str) or PREFLIGHT_CHECK_NAME_RE.fullmatch(check) is None:
+            raise ValueError(
+                'check short name must be 1–64 ASCII letters, digits or hyphens'
+            )
+        return target, check
+
+    def _require_existing_commit(self, target):
+        proc = subprocess.run(
+            ['git', '-C', str(self.repository), 'cat-file', '-t', target],
+            capture_output=True, text=True, timeout=5,
+        )
+        if proc.returncode != 0 or proc.stdout.strip() != 'commit':
+            raise ValueError(
+                f'preflight candidate {target} is not an existing commit in {self.repository}'
+            )
+
+    @staticmethod
+    def _reconcile_locked(state):
+        """Close records whose reaper and check both vanished without a result.
+
+        A still-alive reaper owns the result transition; a still-alive check
+        keeps its slot.  Only the unrecoverable double-death case is resolved
+        here, and it is recorded as failure so admission never publishes on an
+        unobserved outcome and no slot leaks.
+        """
+        changed = False
+        for record in state['identities'].values():
+            if not isinstance(record, dict) or record.get('state') != PREFLIGHT_RUNNING:
+                continue
+            if not record.get('launched'):
+                # The admitting process is still inside its launch handoff.
+                continue
+            check_alive = _pid_is_alive(record.get('check_pid'))
+            worker_alive = _pid_is_alive(record.get('worker_pid'))
+            if not check_alive and not worker_alive:
+                record['state'] = PREFLIGHT_FAILED
+                record['error'] = 'check process ended before its result was recorded'
+                record['updated_at'] = time.time()
+                changed = True
+        return changed
+
+    @staticmethod
+    def _running_count(state):
+        return sum(
+            1 for record in state['identities'].values()
+            if isinstance(record, dict) and record.get('state') == PREFLIGHT_RUNNING
+        )
+
+    # ----------------------------------------------------------------- start
+
+    def start(self, target, check, *, started=None):
+        """Admit ``(target, check)`` and run its check once.
+
+        Returns ``'running'`` for a first acceptance or an existing running
+        identity, ``'passed'``/``'failed'`` on replay of a finished identity,
+        or ``'busy'`` when all slots are occupied (the new identity is not
+        registered and may be retried).  ``started`` is invoked exactly once
+        by the first starter after the check process is confirmed launched and
+        before this call returns; any exception it raises propagates unchanged.
+        """
+        self._validate_identity(target, check)
+        if check not in self.checks:
+            raise ValueError(f'unknown check short name: {check!r}')
+        if started is not None and not callable(started):
+            raise ValueError('started must be callable or None')
+        self._require_existing_commit(target)
+
+        key = self._key(target, check)
+        state_dir = self._state_directory()
+        state_path = state_dir / PREFLIGHT_STATE_NAME
+
+        launch_worker = False
+        invoke_callback = False
+
+        with _preflight_file_lock(state_dir / PREFLIGHT_LOCK_NAME):
+            state = _preflight_load_state(state_path)
+            changed = self._reconcile_locked(state)
+            existing = state['identities'].get(key)
+
+            if isinstance(existing, dict):
+                current = existing.get('state')
+                if current == PREFLIGHT_PASSED or current == PREFLIGHT_FAILED:
+                    if changed:
+                        _atomic_write_json(state_path, state)
+                    return current
+                # Any already-registered running identity is executed exactly
+                # once; its detached reaper (or reconciliation) owns completion.
+                if changed:
+                    _atomic_write_json(state_path, state)
+                return PREFLIGHT_RUNNING
+
+            if len(state['identities']) >= MAX_PREFLIGHT_IDENTITIES:
+                if changed:
+                    _atomic_write_json(state_path, state)
+                raise ValueError(
+                    f'at most {MAX_PREFLIGHT_IDENTITIES} distinct preflight '
+                    'identities may be admitted for one repository state'
+                )
+
+            if self._running_count(state) >= self.slots:
+                # Busy: do not register the identity and do not count it.
+                if changed:
+                    _atomic_write_json(state_path, state)
+                return PREFLIGHT_BUSY
+
+            now = time.time()
+            state['identities'][key] = {
+                'target': target,
+                'check': check,
+                'state': PREFLIGHT_RUNNING,
+                'launched': False,
+                'starter_pid': os.getpid(),
+                'check_pid': None,
+                'worker_pid': None,
+                'exit_code': None,
+                'error': None,
+                'created_at': now,
+                'updated_at': now,
+            }
+            _atomic_write_json(state_path, state)
+            launch_worker = True
+            invoke_callback = started is not None
+
+        if not launch_worker:
+            return PREFLIGHT_RUNNING
+
+        marker = self._spawn_and_confirm(state_dir, key, check, target)
+        if marker.get('pid') is not None:
+            # The check is genuinely running.  The callback runs in the first
+            # starter only; if it raises, the exception reaches the caller
+            # while the detached check and reaper continue to completion.
+            if invoke_callback:
+                started(target, check)
+            return PREFLIGHT_RUNNING
+
+        if marker.get('error') is not None:
+            # The reaper recorded an authoritative failed result; the first
+            # acceptance itself still reports running, observable via status.
+            return PREFLIGHT_RUNNING
+
+        raise RuntimeError('preflight check launch was not confirmed within the timeout')
+
+    def _spawn_and_confirm(self, state_dir, key, check, target):
+        """Spawn the detached reaper and wait for its launch marker."""
+        token = _preflight_token(key)
+        marker_path = state_dir / PREFLIGHT_LAUNCH_DIR / f'{token}.json'
+        worker_log_path = state_dir / PREFLIGHT_LOG_DIR / f'worker-{token}.log'
+
+        try:
+            worker_log = open(worker_log_path, 'ab')
+        except OSError:
+            worker_log = open(os.devnull, 'ab')
+        command = [
+            sys.executable, '-B', str(Path(__file__).resolve()),
+            PREFLIGHT_WORKER_FLAG,
+            str(state_dir), check,
+            self.checks[check], str(self.repository), target,
+        ]
+        try:
+            worker_proc = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=worker_log,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                worker_log.close()
+        # The detached reaper owns the check's real exit status.  This daemon
+        # thread only reaps the reaper process itself in long-lived callers so
+        # it does not become a zombie or trigger a ResourceWarning; it never
+        # waits on or signals the check.
+        threading.Thread(
+            target=worker_proc.wait, name='preflight-worker-reap', daemon=True,
+        ).start()
+
+        deadline = time.monotonic() + PREFLIGHT_LAUNCH_TIMEOUT
+        while True:
+            try:
+                marker = json.loads(marker_path.read_text(encoding='utf-8'))
+                if isinstance(marker, dict):
+                    return marker
+            except FileNotFoundError:
+                pass
+            except (ValueError, OSError):
+                pass
+            if time.monotonic() >= deadline:
+                return {}
+            time.sleep(0.01)
+
+    # --------------------------------------------------------------- status
+
+    def status(self, target, check):
+        """Return ``running``, ``passed``, ``failed`` or ``missing``."""
+        self._validate_identity(target, check)
+        key = self._key(target, check)
+        state_dir = self._state_directory()
+        state_path = state_dir / PREFLIGHT_STATE_NAME
+        with _preflight_file_lock(state_dir / PREFLIGHT_LOCK_NAME):
+            state = _preflight_load_state(state_path)
+            if self._reconcile_locked(state):
+                _atomic_write_json(state_path, state)
+            record = state['identities'].get(key)
+            if not isinstance(record, dict):
+                return PREFLIGHT_MISSING
+            result = record.get('state')
+            if result in (PREFLIGHT_RUNNING, PREFLIGHT_PASSED, PREFLIGHT_FAILED):
+                return result
+            return PREFLIGHT_MISSING
+
+    # -------------------------------------------------------------- publish
+
+    def publish(self, ref, expected, target, check):
+        """Promote ``ref`` through :meth:`Promoter.promote` only after a pass.
+
+        Returns ``'missing'`` when the identity was never admitted,
+        ``'running'`` while its check is unfinished and ``'failed'`` when the
+        check did not pass; none of those move the ref.  On a passed identity
+        the original lineage and compare-and-swap rules apply unchanged and
+        ``'applied'`` is returned; :class:`Rejected` (and the original input
+        ``ValueError`` cases) propagate to the caller.
+        """
+        result = self.status(target, check)
+        if result == PREFLIGHT_MISSING:
+            return PREFLIGHT_MISSING
+        if result == PREFLIGHT_RUNNING:
+            return PREFLIGHT_RUNNING
+        if result == PREFLIGHT_FAILED:
+            return PREFLIGHT_FAILED
+        self._promoter.promote(ref, expected, target)
+        return PREFLIGHT_APPLIED
+
+
+if __name__ == '__main__':  # pragma: no cover - internal detached worker entry
+    if len(sys.argv) > 1 and sys.argv[1] == PREFLIGHT_WORKER_FLAG:
+        _preflight_worker_main(sys.argv[2:])

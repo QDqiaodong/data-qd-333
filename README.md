@@ -86,6 +86,66 @@ Run the Rollout tests with the rest of the regression suite:
 python3 -B -m unittest -v
 ```
 
+## Release preflight checks and Git admission (`Preflight`)
+
+`Preflight(repository, checks, slots)` shares one trusted local repository
+across processes and gates real deployment refs on local checks.  `checks`
+maps 1–8 short names (1–64 ASCII letters, digits or hyphens) to absolute
+paths of caller-authorised executable files outside the repository; `slots`
+is an integer in 1–4 and bounds the number of checks running at once across
+every process.  The configuration is fixed for a reopened state directory.
+
+```python
+from promotion import Preflight
+
+pf = Preflight(repo, {'build-check': '/opt/release/check.sh'}, slots=1)
+result = pf.start(candidate_commit, 'build-check', started=on_started)
+# 'running' on first admission or replay of a live identity;
+# 'passed' / 'failed' on replay of a finished identity;
+# 'busy' when every slot is occupied (the new identity is not registered).
+```
+
+Each check is launched directly with no shell and no caller-supplied
+arguments, with its working directory set to the executable's directory and
+the environment variables `RELEASE_REPO` (the repository's absolute path) and
+`RELEASE_COMMIT` (the candidate's full commit id).  Exit code 0 passes; any
+other exit or a failure to start is a failure.  The candidate must be an
+existing full commit in the repository; malformed input, an unknown check
+name or admitting more than 64 distinct `(commit, check)` identities raises
+`ValueError`.
+
+State lives durably in `<git-dir>/preflight/` (`state.json` plus an `flock`
+serialised lock and per-identity launch/log files).  A detached reaper process
+is the check's parent, collects its real exit status and atomically records
+`passed`/`failed`; slots are counted from unfinished records and are reclaimed
+as soon as a check exits, so a slot is never reassigned while its check is
+still running.  The optional `started(target, check)` callback is invoked once
+by the first starter after the check is confirmed launched and before
+`start` returns; an exception from the callback propagates unchanged.  If the
+calling process is killed (even inside the callback or its process group), the
+check and reaper keep running and leave their real result; other processes
+can immediately query `status` and request slots, and reopening the same
+repository never starts an identity twice.
+
+`status(target, check)` returns `'running'`, `'passed'`, `'failed'` or
+`'missing'` (results survive process restarts).  `publish(ref, expected,
+target, check)` returns `'missing'`, `'running'` or `'failed'` without
+moving the ref unless the identity has passed; on a pass it delegates to the
+unchanged `Promoter.promote` lineage and compare-and-swap rules and returns
+`'applied'`, propagating `Rejected` (and the original input `ValueError`
+cases) exactly as `Promoter.promote` does.  One passed result can therefore be
+published independently to several `refs/heads/deploy/...` branches, each
+judged against its own current active commit.  The original `Promoter`,
+`Rollout` and delivery entries are unchanged and remain the sanctioned writers
+for their existing flows.
+
+Run the Preflight regression tests (including the killed-dispatcher
+multi-process acceptance scenario) with:
+
+```sh
+python3 -B -m unittest test_preflight -v
+```
+
 ## Offline file delivery and disk-bounded nodes
 
 `Promoter.offer(ref, paths)` captures a delivery from the commit the deployment

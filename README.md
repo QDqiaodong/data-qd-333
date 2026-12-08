@@ -272,3 +272,55 @@ script:
 python3 -B -m unittest test_live_switch -v
 python3 -B live_acceptance.py
 ```
+
+## Pinpoint canary stop-loss (`CanaryGuard`)
+
+`CanaryGuard(repository, ref, path)` works on one trusted **non-bare**
+repository, a real deployment ref under `refs/heads/deploy/`, and a single
+repository-relative regular file `path`.  It judges a regression from the
+commits that actually served each probe and, after a confirmed regression,
+restores only that one file on top of the live commit without touching the
+working tree, the real index, Git history or any reflog.
+
+`judge(base, trial, pairs, reports)` takes two distinct commits where `base`
+is an ancestor of `trial`, 1–128 `(old_request, canary_request)` probe pairs
+whose request ids are distinct positive integers, and arbitrarily ordered
+`(request, served_full_commit, success)` reports.  Identical duplicate reports
+count once; conflicting reports, unknown request ids and malformed arguments
+raise `ValueError`.  A request without a report gives `'incomplete'`.  Once all
+reports are in, only pairs really served by `base` on the old side and `trial`
+on the canary side count: `'regressed'` needs at least two
+old-success/new-failure pairs and strictly more of those than
+old-failure/new-success pairs, otherwise `'healthy'`.
+
+`react(action, base, trial, pairs, reports, *, before_apply=None)` returns
+`(status, compensation_commit_or_None)`.  `action` is 1–64 ASCII letters,
+digits or hyphens and a name may only be retried with its original inputs.
+`'incomplete'` and `'healthy'` return immediately and write nothing.  After a
+regression the live commit must be `trial` or a descendant (`'stale'`
+otherwise); `path` must be a regular file differing in content or executable
+bit between `base` and `trial`, and on the live commit it must be present and
+identical in content and mode to `trial` (`'conflict'` otherwise).  When all
+gates pass, one compensation commit is built through a throwaway temporary
+index (never the real one) with the read live commit as its sole parent,
+restoring only `path` to its `base` version.  `before_apply(candidate)` runs
+after the candidate object is readable and before any ref is written; if the
+publisher moves the ref during the callback the result is `'stale'` and the
+action writes nothing.  A returned `'stale'` or `'conflict'` is sticky for the
+action name.
+
+Durable per-action state lives in `<git-dir>/canary-guard/state.json`,
+serialised across processes by an `flock`.  The guard's own ref update carries
+a `canary-guard: <action>` reflog subject, which is the durable witness that
+distinguishes a write performed by this action from the identical commit being
+published through the original `Promoter.promote` (the latter still yields
+`'stale'`).  A stop-loss process may be killed while a Git command or the
+callback is in flight: a reopened guard recognises an action whose ref update
+already landed and replays its original `('applied', candidate)` even after the
+publisher has fast-forwarded, while an action killed before writing converges
+to `'stale'`.  The normal publisher keeps using the unchanged
+`Promoter.promote` entry independently.
+
+```sh
+python3 -B -m unittest test_canary_guard -v
+```

@@ -2747,6 +2747,538 @@ class LiveSwitch:
                 thread.join(max(0.0, deadline - time.monotonic()))
 
 
+# ---------------------------------------------------------------------------
+# Pinpoint canary stop-loss for one regressing configuration file
+# ---------------------------------------------------------------------------
+
+#: An incident action name is 1–64 ASCII letters, digits or hyphens.
+CANARY_ACTION_RE = re.compile(r'[A-Za-z0-9-]{1,64}\Z')
+#: At most 128 matched probe pairs per judged round.
+MAX_CANARY_PAIRS = 128
+#: Durable CanaryGuard state lives inside the trusted repository's Git dir.
+CANARY_STATE_DIR = 'canary-guard'
+CANARY_STATE_NAME = 'state.json'
+CANARY_LOCK_NAME = 'state.lock'
+#: Reflog subject stamped by this guard so its own writes stay identifiable.
+CANARY_REFLOG_PREFIX = 'canary-guard: '
+
+#: Public judgement outcomes.
+CANARY_INCOMPLETE = 'incomplete'
+CANARY_REGRESSED = 'regressed'
+CANARY_HEALTHY = 'healthy'
+#: Public react outcomes (on top of the judgement outcomes above).
+CANARY_APPLIED = 'applied'
+CANARY_STALE = 'stale'
+CANARY_CONFLICT = 'conflict'
+
+
+def _is_full_oid(value):
+    return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+class CanaryGuard:
+    """Pinpoint stop-loss for a configuration file that regressed in canary.
+
+    Parameters:
+        repository: a trusted **non-bare** Git repository (a working tree is
+            required so the deployment ref keeps a reflog and so a temporary
+            index can be staged outside the real one).
+        ref: the real deployment ref under ``refs/heads/deploy/`` that the
+            normal publisher moves through the original
+            :meth:`Promoter.promote`.
+        path: the single repository-relative regular file a confirmed
+            regression is allowed to restore; everything else is preserved.
+
+    The guard never checks out, switches branches, touches the working tree or
+    the real index, rewrites history, expires reflogs or deletes refs.  Its
+    durable per-action state lives in ``<git-dir>/canary-guard/`` and is
+    serialised across processes by an advisory lock, so a stop-loss process may
+    be killed (even inside a Git hook or the ``before_apply`` callback) and a
+    reopened guard converges on the same outcome for the same action name.
+    """
+
+    def __init__(self, repository, ref, path):
+        try:
+            repository_text = os.fspath(repository)
+        except TypeError as exc:
+            raise ValueError('repository must be a path to a Git repository') from exc
+        if not isinstance(repository_text, str) or not repository_text:
+            raise ValueError('repository must be a non-empty path string')
+        self.repository = Path(os.path.abspath(repository_text))
+        self.ref = _validate_ref(ref)
+        self.path = _validate_repo_path(path)
+
+        proc = subprocess.run(
+            ['git', '-C', str(self.repository), 'rev-parse', '--is-bare-repository',
+             '--absolute-git-dir'],
+            capture_output=True, text=True, timeout=10,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or '').strip()
+            raise ValueError(
+                f'{self.repository} is not a usable Git repository: {detail}'
+            )
+        lines = proc.stdout.splitlines()
+        if len(lines) >= 2 and lines[0].strip() == 'true':
+            raise ValueError('CanaryGuard requires a trusted non-bare repository')
+        self._git_dir = Path(lines[-1].strip())
+        self._promoter = Promoter(self.repository)
+
+    # ------------------------------------------------------------- git helpers
+
+    def _run_git(self, *args, input_bytes=None, env=None):
+        # No timeout: a launched Git command (for example one paused inside a
+        # reference-transaction hook) must be allowed to finish on its own;
+        # the stop-loss process may be killed and reopened while it runs.
+        return subprocess.run(
+            ['git', '-C', str(self.repository), *args],
+            input=input_bytes,
+            capture_output=True,
+            env=env,
+        )
+
+    def _require_commit(self, oid):
+        if not _is_full_oid(oid):
+            raise ValueError('expected a full Git commit id')
+        proc = self._run_git('cat-file', '-t', oid)
+        object_type = proc.stdout.decode('ascii', 'replace').strip()
+        if proc.returncode != 0 or object_type != 'commit':
+            raise ValueError(f'{oid} is not an existing commit')
+        return oid
+
+    def _is_ancestor(self, older, newer):
+        """True when ``older`` is an ancestor of ``newer`` (distinct commits)."""
+        proc = self._run_git('merge-base', '--is-ancestor', older, newer)
+        if proc.returncode == 1:
+            return False
+        if proc.returncode != 0:
+            detail = proc.stderr.decode('utf-8', 'replace').strip()
+            raise Rejected(f'cannot verify commit lineage: {detail}')
+        return True
+
+    def _read_head(self):
+        """Read the real deployment ref; Rejected propagates when it is absent."""
+        return self._promoter.read(self.ref)
+
+    def _ls_tree_entry(self, commit, path):
+        """Return ``(mode, type, oid)`` for an exact path, or three Nones."""
+        return self._promoter._ls_tree_regular_file(commit, path)
+
+    def _regular_file_entry(self, commit, path):
+        mode, object_type, object_sha = self._ls_tree_entry(commit, path)
+        if mode is None or not mode.startswith('100') or object_type != 'blob':
+            return None
+        return mode, object_sha
+
+    # ------------------------------------------------------------- state dir
+
+    def _state_directory(self):
+        directory = self._git_dir / CANARY_STATE_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def _state_path(self):
+        return self._state_directory() / CANARY_STATE_NAME
+
+    def _load_state(self):
+        data = _read_json(self._state_path(), None)
+        if not isinstance(data, dict) or not isinstance(data.get('actions'), dict):
+            return {'version': 1, 'actions': {}}
+        return data
+
+    def _save_state(self, state):
+        _atomic_write_json(self._state_path(), state)
+
+    @contextlib.contextmanager
+    def _state_lock(self):
+        handle = open(self._state_directory() / CANARY_LOCK_NAME, 'a+b')
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
+    # ------------------------------------------------------------------ judge
+
+    def _validate_round(self, base, trial, pairs, reports):
+        """Validate every argument and return normalised pairs/reports."""
+        self._require_commit(base)
+        self._require_commit(trial)
+        if base == trial:
+            raise ValueError('base and trial must be distinct commits')
+        if not self._is_ancestor(base, trial):
+            raise ValueError('base must be an ancestor of trial')
+
+        if isinstance(pairs, (str, bytes)) or not isinstance(pairs, Sequence):
+            raise ValueError('pairs must be a sequence of (old, canary) request pairs')
+        pair_list = list(pairs)
+        if not 1 <= len(pair_list) <= MAX_CANARY_PAIRS:
+            raise ValueError(f'pairs must contain 1–{MAX_CANARY_PAIRS} entries')
+        normalised_pairs = []
+        known_requests = set()
+        for pair in pair_list:
+            if isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence) \
+                    or len(pair) != 2:
+                raise ValueError('each pair must be a (old_request, canary_request) pair')
+            old_id, canary_id = pair
+            if isinstance(old_id, bool) or isinstance(canary_id, bool) \
+                    or not isinstance(old_id, int) or not isinstance(canary_id, int) \
+                    or old_id <= 0 or canary_id <= 0:
+                raise ValueError('request ids must be distinct positive integers')
+            if old_id in known_requests or canary_id in known_requests:
+                raise ValueError('request ids must be distinct within one round')
+            known_requests.add(old_id)
+            known_requests.add(canary_id)
+            normalised_pairs.append((old_id, canary_id))
+
+        if isinstance(reports, (str, bytes)) or not isinstance(reports, Sequence):
+            raise ValueError('reports must be a sequence of (request, commit, success)')
+        observed = {}
+        for report in reports:
+            if isinstance(report, (str, bytes)) or not isinstance(report, Sequence) \
+                    or len(report) != 3:
+                raise ValueError('each report must be a (request, commit, success) triple')
+            request_id, served_commit, success = report
+            if isinstance(request_id, bool) or not isinstance(request_id, int) \
+                    or request_id <= 0:
+                raise ValueError('report request ids must be positive integers')
+            if request_id not in known_requests:
+                raise ValueError(f'unknown request id in reports: {request_id}')
+            if not _is_full_oid(served_commit):
+                raise ValueError('the served commit must be a full Git object id')
+            if not isinstance(success, bool):
+                raise ValueError('the success flag must be a boolean')
+            entry = (served_commit, success)
+            previous = observed.get(request_id)
+            if previous is not None and previous != entry:
+                raise ValueError(f'conflicting reports for request {request_id}')
+            observed[request_id] = entry
+
+        normalised_reports = tuple(
+            sorted((rid, commit, ok) for rid, (commit, ok) in observed.items())
+        )
+        return tuple(normalised_pairs), normalised_reports, observed
+
+    @staticmethod
+    def _verdict(base, trial, normalised_pairs, observed):
+        if len(observed) != len({rid for pair in normalised_pairs for rid in pair}):
+            return CANARY_INCOMPLETE
+
+        regressed_pairs = 0
+        recovered_pairs = 0
+        for old_id, canary_id in normalised_pairs:
+            old_commit, old_success = observed[old_id]
+            canary_commit, canary_success = observed[canary_id]
+            # Only pairs really served by the two compared generations count.
+            if old_commit != base or canary_commit != trial:
+                continue
+            if old_success and not canary_success:
+                regressed_pairs += 1
+            elif not old_success and canary_success:
+                recovered_pairs += 1
+
+        if regressed_pairs >= 2 and regressed_pairs > recovered_pairs:
+            return CANARY_REGRESSED
+        return CANARY_HEALTHY
+
+    def judge(self, base, trial, pairs, reports):
+        """Judge one canary observation round from the real serving commits.
+
+        ``pairs`` lists 1–128 ``(old_request, canary_request)`` probe pairs;
+        request ids are distinct positive integers within the round.  Reports
+        arrive in any order as ``(request, served_full_commit, success_bool)``.
+        Identical duplicate reports count once; conflicting reports, unknown
+        request ids and malformed arguments raise :class:`ValueError`.
+
+        Returns ``'incomplete'`` while any request lacks a report.  Once every
+        request is reported, only pairs whose old side was really served by
+        ``base`` and whose canary side was really served by ``trial`` count:
+        ``'regressed'`` needs at least two old-success/new-failure pairs and
+        strictly more of those than old-failure/new-success pairs, otherwise
+        ``'healthy'``.
+        """
+        normalised_pairs, _reports, observed = self._validate_round(
+            base, trial, pairs, reports)
+        return self._verdict(base, trial, normalised_pairs, observed)
+
+    # ------------------------------------------------------------------ react
+
+    def react(self, action, base, trial, pairs, reports, *, before_apply=None):
+        """Judge a round and, on a confirmed regression, restore one file.
+
+        Returns ``(status, compensation_commit_or_None)``.  ``'incomplete'`` and
+        ``'healthy'`` rounds return immediately without writing anything.  After
+        a regression the live deployment must be ``trial`` or a descendant
+        (otherwise ``'stale'``); the guarded ``path`` must be a regular file
+        differing in content or executable bit between ``base`` and ``trial``
+        and must be identical (content and mode) between the live commit and
+        ``trial`` (otherwise ``'conflict'``).  When all gates pass, one
+        compensation commit is created with the read live commit as its sole
+        parent and only ``path`` restored to its ``base`` version; the working
+        tree and the real index are never modified.
+
+        ``before_apply(candidate)`` runs after the candidate is readable by Git
+        and before any ref is written.  The normal publisher may advance the ref
+        during that window; such a change yields ``'stale'`` and writes nothing.
+        A retried action name always compares against the live commit captured
+        before its first callback, and an action whose ref write already landed
+        replays its original ``('applied', candidate)`` even after a fast-forward
+        or a process restart.
+        """
+        if not isinstance(action, str) or CANARY_ACTION_RE.fullmatch(action) is None:
+            raise ValueError(
+                'action must be 1–64 ASCII letters, digits or hyphens'
+            )
+        if before_apply is not None and not callable(before_apply):
+            raise ValueError('before_apply must be callable or None')
+
+        # Validate and normalise every argument before touching durable state,
+        # so a malformed call can never masquerade as (or corrupt) an action.
+        normalised_pairs, normalised_reports, observed = self._validate_round(
+            base, trial, pairs, reports)
+
+        with self._state_lock():
+            state = self._load_state()
+            record = state['actions'].get(action)
+            if record is not None:
+                # An action name may only be retried with its original inputs;
+                # this is checked before any verdict short-circuit.
+                return self._replay_record(
+                    record, action, base, trial, normalised_pairs,
+                    normalised_reports, before_apply,
+                )
+
+            verdict = self._verdict(base, trial, normalised_pairs, observed)
+            if verdict in (CANARY_INCOMPLETE, CANARY_HEALTHY):
+                return verdict, None
+
+            head = self._read_head()
+            if not self._is_ancestor(trial, head):
+                return self._finish_terminal(
+                    state, action, CANARY_STALE, None, head, base, trial,
+                    normalised_pairs, normalised_reports,
+                )
+
+            if not self._path_eligible(base, trial):
+                return self._finish_terminal(
+                    state, action, CANARY_CONFLICT, None, head, base, trial,
+                    normalised_pairs, normalised_reports,
+                )
+
+            trial_entry = self._regular_file_entry(trial, self.path)
+            head_entry = self._regular_file_entry(head, self.path)
+            if head_entry is None or head_entry != trial_entry:
+                # Missing on the live commit, or its content/mode drifted from
+                # the canary version: restoring it blindly is not safe.
+                return self._finish_terminal(
+                    state, action, CANARY_CONFLICT, None, head, base, trial,
+                    normalised_pairs, normalised_reports,
+                )
+
+            candidate = self._build_compensation(head, base)
+            # Durable intent before the callback/ref write: a kill here leaves
+            # the comparison head and candidate for an exact replay.
+            state['actions'][action] = {
+                'status': 'pending',
+                'base': base,
+                'trial': trial,
+                'path': self.path,
+                'head': head,
+                'candidate': candidate,
+                'pairs': [list(pair) for pair in normalised_pairs],
+                'reports': [list(report) for report in normalised_reports],
+            }
+            self._save_state(state)
+
+            return self._apply_pending(
+                state, action, state['actions'][action], before_apply,
+            )
+
+    # ------------------------------------------------------------- internals
+
+    def _path_eligible(self, base, trial):
+        """Regular file in both commits with a content or mode difference."""
+        base_entry = self._regular_file_entry(base, self.path)
+        trial_entry = self._regular_file_entry(trial, self.path)
+        if base_entry is None or trial_entry is None:
+            return False
+        return base_entry != trial_entry
+
+    def _build_compensation(self, head, base):
+        """Create a child of ``head`` restoring only ``path`` to ``base``.
+
+        A throwaway index outside ``.git/index`` is populated from ``head`` and
+        has the single guarded path replaced with the base blob/mode, so the
+        working tree and the real index are never read or written.
+        """
+        base_mode, base_blob = self._regular_file_entry(base, self.path)
+        fd, tmp_index = tempfile.mkstemp(
+            prefix='.canary-index-', suffix='.tmp', dir=str(self._state_directory())
+        )
+        os.close(fd)
+        os.unlink(tmp_index)
+        index_env = dict(os.environ, GIT_INDEX_FILE=tmp_index)
+        try:
+            read = subprocess.run(
+                ['git', '-C', str(self.repository), 'read-tree', head],
+                capture_output=True, env=index_env,
+            )
+            if read.returncode != 0:
+                raise Rejected(
+                    'cannot stage the live commit for compensation: '
+                    + read.stderr.decode('utf-8', 'replace').strip()
+                )
+            cacheinfo = f'{base_mode} {base_blob}\t{self.path}\0'.encode('utf-8')
+            updated = subprocess.run(
+                ['git', '-C', str(self.repository),
+                 'update-index', '-z', '--index-info'],
+                input=cacheinfo, capture_output=True, env=index_env,
+            )
+            if updated.returncode != 0:
+                raise Rejected(
+                    'cannot restore the guarded path in the temporary index: '
+                    + updated.stderr.decode('utf-8', 'replace').strip()
+                )
+            tree_proc = subprocess.run(
+                ['git', '-C', str(self.repository), 'write-tree'],
+                capture_output=True, env=index_env,
+            )
+            if tree_proc.returncode != 0:
+                raise Rejected(
+                    'cannot write the compensation tree: '
+                    + tree_proc.stderr.decode('utf-8', 'replace').strip()
+                )
+            tree = tree_proc.stdout.decode('ascii').strip()
+            message = (
+                f'canary-guard: restore {self.path}\n\n'
+                f'Incident action restores this single path to {base[:12]} '
+                f'on top of {head[:12]}; all other paths are unchanged.\n'
+            ).encode('utf-8')
+            commit_proc = self._run_git(
+                'commit-tree', tree, '-p', head,
+                input_bytes=message,
+            )
+            if commit_proc.returncode != 0:
+                raise Rejected(
+                    'cannot create the compensation commit: '
+                    + commit_proc.stderr.decode('utf-8', 'replace').strip()
+                )
+            candidate = commit_proc.stdout.decode('ascii').strip()
+            self._require_commit(candidate)
+            return candidate
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_index)
+
+    def _reflog_records_our_write(self, action, candidate):
+        """True when this guard's own CAS moved the ref to ``candidate``.
+
+        The reflog subject is the only durable witness that distinguishes a
+        ref update performed by this action from an identical commit published
+        by the normal publisher through ``Promoter.promote``.  The trusted
+        repository never expires or deletes its reflog.
+        """
+        subject = CANARY_REFLOG_PREFIX + action
+        proc = self._run_git(
+            'reflog', 'show', '--no-abbrev', '--format=%H%x1f%gs', self.ref,
+        )
+        if proc.returncode != 0:
+            return False
+        for line in proc.stdout.decode('utf-8', 'replace').splitlines():
+            new_oid, separator, reflog_subject = line.partition('\x1f')
+            if separator and new_oid == candidate and reflog_subject == subject:
+                return True
+        return False
+
+    def _apply_pending(self, state, action, record, before_apply):
+        """Drive a pending record to ``applied`` or a sticky terminal status."""
+        candidate = record['candidate']
+        expected_head = record['head']
+
+        # A previous process may already have landed the ref update before it
+        # died (including inside a paused reference-transaction hook).
+        if self._reflog_records_our_write(action, candidate):
+            record['status'] = CANARY_APPLIED
+            self._save_state(state)
+            return CANARY_APPLIED, candidate
+
+        current = self._read_head()
+        if current != expected_head:
+            # The publisher moved first, or the identical candidate was written
+            # by the publisher rather than by this action: never write.
+            record['status'] = CANARY_STALE
+            self._save_state(state)
+            return CANARY_STALE, None
+
+        if before_apply is not None:
+            # The candidate is already a readable Git object here.  Any
+            # exception propagates unchanged and the pending record is retained.
+            before_apply(candidate)
+            current = self._read_head()
+            if current != expected_head:
+                record['status'] = CANARY_STALE
+                self._save_state(state)
+                return CANARY_STALE, None
+
+        update = self._run_git(
+            'update-ref', '--no-deref', '--create-reflog',
+            '-m', CANARY_REFLOG_PREFIX + action,
+            self.ref, candidate, expected_head,
+        )
+        if update.returncode != 0:
+            detail = update.stderr.decode('utf-8', 'replace').strip()
+            raise Rejected(f'compensation ref update failed: {detail}')
+
+        record['status'] = CANARY_APPLIED
+        self._save_state(state)
+        return CANARY_APPLIED, candidate
+
+    def _replay_record(self, record, action, base, trial, pairs, reports,
+                       before_apply):
+        """Replay a durable action; only the original inputs are accepted."""
+        if (
+            record.get('base') != base or record.get('trial') != trial
+            or record.get('path') != self.path
+            or tuple(tuple(p) for p in record.get('pairs', ())) != pairs
+            or tuple(tuple(r) for r in record.get('reports', ())) != reports
+        ):
+            raise ValueError(
+                f'action {action!r} may only be retried with its original inputs'
+            )
+
+        status = record.get('status')
+        candidate = record.get('candidate')
+        if status == CANARY_APPLIED:
+            # Even if the ref has since fast-forwarded, the action that already
+            # landed returns its original result without another callback/write.
+            return CANARY_APPLIED, candidate
+        if status in (CANARY_STALE, CANARY_CONFLICT):
+            return status, None
+        if status == 'pending':
+            state = self._load_state()
+            return self._apply_pending(
+                state, action, state['actions'][action], before_apply,
+            )
+        raise Rejected(f'unrecognised canary-guard record state: {status!r}')
+
+    def _finish_terminal(self, state, action, status, candidate, head,
+                         base, trial, pairs, reports):
+        state['actions'][action] = {
+            'status': status,
+            'base': base,
+            'trial': trial,
+            'path': self.path,
+            'head': head,
+            'candidate': candidate,
+            'pairs': [list(pair) for pair in pairs],
+            'reports': [list(report) for report in reports],
+        }
+        self._save_state(state)
+        return status, None
+
+
 if __name__ == '__main__':  # pragma: no cover - internal detached worker entry
     if len(sys.argv) > 1 and sys.argv[1] == PREFLIGHT_WORKER_FLAG:
         _preflight_worker_main(sys.argv[2:])
